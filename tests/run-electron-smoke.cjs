@@ -6,7 +6,7 @@ const { spawnSync } = require("node:child_process");
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "desktop-pet-smoke-"));
 const env = { ...process.env, PET_SMOKE_DATA: dataDir };
 delete env.ELECTRON_RUN_AS_NODE;
-const args = process.argv.slice(2).filter((arg) => arg !== "--packaged");
+const args = [...new Set(["--dev", ...process.argv.slice(2).filter((arg) => arg !== "--packaged")])];
 let status = 0;
 try {
   if (process.argv.includes("--packaged")) {

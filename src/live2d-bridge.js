@@ -19,6 +19,13 @@
   let loadTimer;
   let locationRequest = 0;
   const locations = new Map();
+  let watchHitMask = false;
+  let currentMask = null;
+
+  function setMask(value) {
+    currentMask = value;
+    window.dispatchEvent?.(new Event("pet-model-hit-mask"));
+  }
 
   function settleLocation(request, kind = null) {
     const pending = locations.get(request);
@@ -93,6 +100,7 @@
     stopMouth();
     clearTimeout(loadTimer);
     frame?.remove(); frame = null; ready = loaded = false;
+    if (currentMask) setMask(null);
     desiredExpression = -1;
     current = next;
     stage.hidden = !next;
@@ -119,12 +127,20 @@
       send("options", current);
       send("expression", { index: desiredExpression });
       send("presence", { state: presence });
+      if (watchHitMask) send("watch-hit-mask", { active: true });
     }
     if (event.data.type === "error") { clearTimeout(loadTimer); message("live2d.loadFailed"); }
     if (event.data.type === "location") {
       const kind = event.data.kind;
       settleLocation(event.data.request, ["head", "greet"].includes(kind) ? kind : null);
     }
+    if (event.data.type === "hit-mask" && watchHitMask && loaded && event.data.id === current?.id
+      && window.DesktopPetHitMask.validMask(event.data.mask, 192)) setMask(event.data.mask);
+  });
+  window.desktopPet.onPetModelHitDemand?.((active) => {
+    watchHitMask = active === true;
+    if (loaded) send("watch-hit-mask", { active: watchHitMask });
+    if (!watchHitMask && currentMask) setMask(null);
   });
   window.desktopPet.onModelAction((action) => {
     if (current?.id === action.id) {
@@ -135,6 +151,7 @@
   status.addEventListener("click", () => window.desktopPet.openCompanionSettings());
   window.DesktopPetModel = {
     apply, attachAudio, stopMouth, locate,
+    hitMask: () => currentMask,
     cycle: () => { if (loaded) send("cycle"); },
     expression: (index) => { desiredExpression = index; if (loaded) send("expression", { index }); },
     touch: (kind = "greet") => { if (loaded) send("touch", { kind }); },

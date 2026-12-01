@@ -11,7 +11,9 @@ const lastReplyButton = document.querySelector("#last-reply");
 const talkButton = document.querySelector("#talk");
 const petMenuButton = document.querySelector("#pet-menu");
 const ctx = canvas.getContext("2d", { alpha: true });
+const initialCanvasSize = { width: canvas.width, height: canvas.height };
 const i18n = window.DesktopPetI18n;
+const petBehavior = window.DesktopPetBehavior;
 const SINGLE_CLICK_DELAY = 280;
 const CLICK_ONLY_COOLDOWN = 220;
 
@@ -72,6 +74,7 @@ let clickOnlyReadyAt = 0;
 let ignoreSingleClicksUntil = 0;
 let interactionTicket = 0;
 let hoverReadyAt = 0;
+let hoveringSprite = false;
 let bubbleTimer;
 let didShowStartupGreeting = false;
 let activeLanguage = "zh-CN";
@@ -89,6 +92,13 @@ let queuedNotice = null;
 let bubbleVisible = false;
 let interactionReadyAt = 0;
 let interactionVariants = { head: 0, greet: 0, drop: 0 };
+let behaviorController;
+let behaviorChatPhase = null;
+let behaviorChatExpression = null;
+let behaviorChatBusy = false;
+let behaviorVoiceActive = false;
+let animationPlayer;
+let hitRegions;
 
 function text(key, variables = {}) {
   return i18n.t(key, variables, activeLanguage);
@@ -104,29 +114,35 @@ function draw() {
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = "high";
   ctx.drawImage(spriteImage, sx, sy, frame.width, frame.height, 0, 0, canvas.width, canvas.height);
+  hitRegions?.present(spriteImage, sx, sy, frame.width, frame.height, 0, 0, canvas.width, canvas.height);
 }
 
 function applyPetLayout() {
-  const availableScale = Math.min(Number.isFinite(window.innerWidth) ? window.innerWidth / 192 : Infinity,
-    Number.isFinite(window.innerHeight) ? Math.max(0, window.innerHeight - 160 - (window.DesktopPetCompanionInput?.isOpen() ? 88 : 0)) / 208 : Infinity);
+  const size = petBehavior.displaySize(character.behavior, character.frame);
+  const inputOpen = window.DesktopPetCompanionInput?.isOpen();
+  const availableScale = Math.min(Number.isFinite(window.innerWidth) ? window.innerWidth / size.width : Infinity,
+    Number.isFinite(window.innerHeight) ? Math.max(0, window.innerHeight - 160 - (inputOpen ? 88 : 0)) / size.height : Infinity);
   const scale = Math.min(settings.scale, availableScale);
-  const petWidth = Math.round(192 * scale);
-  const petHeight = Math.round(208 * scale);
+  const petWidth = Math.round(size.width * scale);
+  const petHeight = Math.round(size.height * scale);
   document.documentElement.style.setProperty("--pet-width", `${petWidth}px`);
   document.documentElement.style.setProperty("--pet-height", `${petHeight}px`);
+  behaviorController?.idleAvailabilityChanged();
 }
 
 function startAnimation() {
   window.clearInterval(animationTimer);
   if (character.type === "live2d") return;
+  if (animationPlayer) { animationPlayer.play(state); return; }
   const current = character.states[state] || character.states.idle;
+  if (behaviorController && current.frames === 1) { draw(); return; }
   animationTimer = window.setInterval(() => {
-    if (settings.expressionMode === "clickOnly" && !dragStart) {
+    if (!behaviorController && settings.expressionMode === "clickOnly" && !dragStart) {
       draw();
       return;
     }
     // Play a conversational gesture once, then hold its expression while speaking.
-    frameIndex = conversationActive && state === conversationAction
+    frameIndex = !behaviorController && conversationActive && state === conversationAction
       ? Math.min(frameIndex + 1, current.frames - 1)
       : (frameIndex + 1) % current.frames;
     draw();
@@ -148,7 +164,7 @@ function setState(nextState) {
 
 function scheduleIdleBehavior() {
   window.clearTimeout(idleTimer);
-  if (character.type === "live2d" || settings.expressionMode !== "automatic" || conversationActive) return;
+  if (character.behavior || character.type === "live2d" || settings.expressionMode !== "automatic" || conversationActive) return;
 
   const delay = 22000 + Math.random() * 15000;
   idleTimer = window.setTimeout(() => {
@@ -225,11 +241,26 @@ function normalizeCharacter(nextCharacter) {
 }
 
 function applyAppState(nextAppState = {}) {
+  if (!hitRegions && nextAppState.mouseThroughSupported) {
+    hitRegions = window.DesktopPetHitRegions.create(canvas, window.desktopPet, () => window.DesktopPetModel?.hitMask());
+  }
   if (Number.isFinite(nextAppState.speechGeneration)) speechGeneration = Math.max(speechGeneration, nextAppState.speechGeneration);
   const nextCharacter = normalizeCharacter(nextAppState.activeCharacter);
   const characterChanged = nextCharacter.id !== character.id;
   const modeChanged = nextAppState.settings?.expressionMode !== settings.expressionMode;
   const previousTts = JSON.stringify(settings.tts);
+  if (characterChanged && (character.behavior || nextCharacter.behavior)) {
+    cancelDrag();
+    behaviorController?.dispose();
+    behaviorController = null;
+    behaviorChatBusy = behaviorVoiceActive = false;
+  }
+  if (characterChanged && animationPlayer) {
+    animationPlayer.dispose();
+    animationPlayer = null;
+    canvas.width = initialCanvasSize.width;
+    canvas.height = initialCanvasSize.height;
+  }
   character = nextCharacter;
   settings = {
     language: nextAppState.settings?.language || nextAppState.language || "system",
@@ -255,6 +286,7 @@ function applyAppState(nextAppState = {}) {
     },
   };
   if (characterChanged) {
+    hoveringSprite = false;
     interactionReadyAt = 0;
     interactionVariants = { head: 0, greet: 0, drop: 0 };
     clearPresentation();
@@ -271,10 +303,31 @@ function applyAppState(nextAppState = {}) {
   applyPetLayout();
   window.DesktopPetModel?.apply(character, settings, conversationActive || speechActive);
 
+  if (character.animation) {
+    if (!animationPlayer) {
+      ++spriteLoadToken;
+      spriteImage = null;
+      window.clearInterval(animationTimer);
+      window.clearTimeout(idleTimer);
+      canvas.width = character.frame.width;
+      canvas.height = character.frame.height;
+      hitRegions?.clear();
+      animationPlayer = window.DesktopPetAnimation.createPlayer(character, {
+        canvas, load: loadSprite,
+        onDraw: hitRegions?.present,
+        schedule: (callback, delay) => window.setTimeout(callback, delay),
+        cancel: (id) => window.clearTimeout(id),
+      });
+      resetAfterSettingsChange();
+    } else if (modeChanged) resetAfterSettingsChange();
+    return;
+  }
+
   if (character.type === "live2d") {
     ++spriteLoadToken;
     spriteImage = null;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
+    hitRegions?.clear();
     window.clearInterval(animationTimer);
     window.clearTimeout(idleTimer);
     if (characterChanged || modeChanged) resetAfterSettingsChange();
@@ -289,6 +342,7 @@ function applyAppState(nextAppState = {}) {
     window.clearTimeout(idleTimer);
     spriteImage = null;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
+    hitRegions?.clear();
     loadSprite(character.spritePath)
       .then((image) => {
         if (token !== spriteLoadToken) return;
@@ -313,6 +367,19 @@ function resetAfterSettingsChange() {
   temporaryToken += 1;
   state = "idle";
   frameIndex = 0;
+  behaviorController?.dispose();
+  if (character.behavior) {
+    behaviorController = petBehavior.create(character.behavior, {
+      show: setState,
+      schedule: (callback, delay) => window.setTimeout(callback, delay),
+      cancel: (id) => window.clearTimeout(id),
+      canIdle: () => settings.expressionMode === "automatic" && !dragStart && !bubbleVisible
+        && !behaviorChatBusy && !window.DesktopPetCompanionInput?.isOpen(),
+    });
+    startAnimation();
+    updateBehaviorChat();
+    return;
+  }
   if (character.type === "live2d") {
     window.DesktopPetModel?.expression(-1);
     scheduleStartupGreeting();
@@ -364,6 +431,7 @@ function handleClick(kind = "greet") {
 }
 
 function handleDoubleClick() {
+  if (character.behavior) return;
   interactionTicket++;
   window.clearTimeout(clickTimer);
   if (character.type === "live2d" || settings.expressionMode === "clickOnly" || conversationActive || speechActive) return;
@@ -408,20 +476,28 @@ function handleClickOnlyPointerClick() {
 }
 
 function beginDrag(event) {
-  if (event.button !== 0) return;
+  if (event.button !== 0 || dragStart || (character.behavior && !behaviorController)) return;
+  if (event.isTrusted && hitRegions && !hitRegions.hitsCharacter(event.clientX, event.clientY)) return;
   interactionTicket++;
   window.clearTimeout(clickTimer);
   const bounds = canvas.getBoundingClientRect();
+  const point = { x: (event.clientX - bounds.left) / bounds.width, y: (event.clientY - bounds.top) / bounds.height };
+  const zonePoint = hitRegions?.spritePoint(event.clientX, event.clientY) || point;
+  const target = character.behavior && petBehavior.clickTarget(zonePoint, character.behavior.headFraction);
+  if (character.behavior && !target) return;
   dragStart = {
     x: event.screenX,
     y: event.screenY,
+    pointerId: event.pointerId,
     time: performance.now(),
-    kind: (event.clientY - bounds.top) / bounds.height < 0.46 ? "head" : "greet",
-    point: { x: (event.clientX - bounds.left) / bounds.width, y: (event.clientY - bounds.top) / bounds.height },
+    kind: target || (zonePoint.y < 0.46 ? "head" : "greet"),
+    point,
     expression: { state, frame: frameIndex },
   };
   didDrag = false;
   canvas.classList.add("dragging");
+  if (event.isTrusted) canvas.setPointerCapture(event.pointerId);
+  behaviorController?.idleAvailabilityChanged();
   window.desktopPet.dragStart();
   window.clearInterval(dragInterval);
   dragInterval = window.setInterval(async () => {
@@ -434,6 +510,10 @@ function beginDrag(event) {
       return;
     }
     if (dragStart !== activeDrag) return;
+    if (behaviorController) {
+      if (petBehavior.isMovement(movement.dx, movement.dy)) markBehaviorDrag();
+      return;
+    }
     if (Math.abs(movement.dx) > 2 || Math.abs(movement.dy) > 2) {
       if (!didDrag) window.DesktopPetModel?.dragging(true);
       didDrag = true;
@@ -446,9 +526,22 @@ function beginDrag(event) {
   }, 16);
 }
 
+function markBehaviorDrag() {
+  didDrag = true;
+  behaviorController.setDragging(true);
+}
+
+function isDragPointer(event) {
+  return dragStart && (dragStart.pointerId == null || event.pointerId === dragStart.pointerId);
+}
+
 function endDrag(event) {
-  if (!dragStart) return;
+  if (!isDragPointer(event)) return;
   window.clearInterval(dragInterval);
+  if (behaviorController && petBehavior.isMovement(event.screenX - dragStart.x, event.screenY - dragStart.y)) {
+    markBehaviorDrag();
+    window.desktopPet.dragMove().catch(() => {});
+  }
   window.desktopPet.dragEnd();
   canvas.classList.remove("dragging");
 
@@ -457,6 +550,14 @@ function endDrag(event) {
   dragStart = null;
   window.DesktopPetModel?.dragging(false);
 
+  if (behaviorController) {
+    if (didDrag) behaviorController.setDragging(false);
+    else if (kind === "body") window.DesktopPetCompanionInput?.open();
+    else if (!behaviorChatBusy) behaviorController.pat();
+    didDrag = false;
+    behaviorController.idleAvailabilityChanged();
+    return;
+  }
   if (didDrag) {
     didDrag = false;
     if (settings.expressionMode === "clickOnly") {
@@ -524,9 +625,12 @@ function dismissBubble() {
   updateBubbleControls();
   conversationActive = false;
   conversationAction = "idle";
+  behaviorChatPhase = null;
+  behaviorChatExpression = null;
+  updateBehaviorChat();
   window.DesktopPetModel?.busy(speechActive);
   temporaryToken += 1;
-  if (settings.expressionMode === "automatic" && !dragStart) setState("idle");
+  if (!character.behavior && settings.expressionMode === "automatic" && !dragStart) setState("idle");
   scheduleIdleBehavior();
   const pending = queuedNotice;
   queuedNotice = null;
@@ -567,6 +671,7 @@ function showBubble(text, duration = Math.min(22000, Math.max(4500, String(text 
   speechBubble.classList.add("visible");
   speechCard.hidden = false;
   bubbleVisible = true;
+  behaviorController?.idleAvailabilityChanged();
   hideBubbleLater(duration);
 }
 
@@ -736,6 +841,7 @@ function handlePetMessage(message = {}) {
   const wasStreaming = bubbleStreaming;
   const nextPresentationId = isChat ? message.presentationId ?? null : null;
   if (nextPresentationId !== presentationId || !isChat) {
+    behaviorChatExpression = null;
     bubblePinned = message.pinned === true;
     presentationId = nextPresentationId;
     updateBubbleControls();
@@ -745,6 +851,11 @@ function handlePetMessage(message = {}) {
   const bubbleText = typeof message === "object" && message.bubbleText ? message.bubbleText : text;
   const action = typeof message === "object" ? message.action : "";
   if (isChat) {
+    if (character.behavior) {
+      behaviorChatPhase = message.phase || null;
+      if (character.animation && ["happy", "angry", "shy"].includes(action)) behaviorChatExpression = action;
+      updateBehaviorChat();
+    }
     if (!conversationActive || (!wasStreaming && bubbleStreaming)) conversationAction = "idle";
     conversationActive = true;
     window.DesktopPetModel?.busy(true);
@@ -757,7 +868,7 @@ function handlePetMessage(message = {}) {
   if (typeof message !== "object" || message.speak !== false) {
     speakText(text);
   }
-  if (settings.expressionMode === "automatic" && !dragStart) {
+  if (!character.behavior && settings.expressionMode === "automatic" && !dragStart) {
     if (isChat) setState(conversationAction);
     else if (action && character.states[action]) playTemporary(action, Math.max(temporaryDuration(action), 1200));
     if (isChat && character.type === "live2d" && !message.streaming && message.replyMotion
@@ -781,7 +892,9 @@ function startupGreetingText() {
 function scheduleStartupGreeting() {
   if (didShowStartupGreeting) return;
   didShowStartupGreeting = true;
+  if (character.behavior) return;
   window.setTimeout(() => {
+    if (character.behavior) return;
     handlePetMessage({ text: startupGreetingText(), action: "waving", duration: 2800, speak: false });
   }, 650);
 }
@@ -801,40 +914,59 @@ canvas.addEventListener("pointerdown", beginDrag);
 // PointerEvent.detail can be zero; mousedown retains the platform's click count.
 canvas.addEventListener("mousedown", event => { if (dragStart) dragStart.clickCount = event.detail; });
 canvas.addEventListener("pointermove", (event) => {
-  if (dragStart || character.type !== "live2d") return;
+  if (behaviorController && isDragPointer(event) && petBehavior.isMovement(event.screenX - dragStart.x, event.screenY - dragStart.y)) markBehaviorDrag();
+  if (character.type !== "live2d") { if (hitRegions) handleSpriteHover(event); return; }
+  if (dragStart) return;
   const bounds = canvas.getBoundingClientRect();
   window.DesktopPetModel?.gaze((event.clientX - bounds.left) / bounds.width * 0.7 - 0.35,
     0.25 - (event.clientY - bounds.top) / bounds.height * 0.5);
 });
-canvas.addEventListener("pointerleave", () => window.DesktopPetModel?.gaze(0, 0));
+canvas.addEventListener("pointerleave", () => { hoveringSprite = false; window.DesktopPetModel?.gaze(0, 0); });
 canvas.addEventListener("dblclick", handleDoubleClick);
-canvas.addEventListener("pointerenter", () => {
-  if (character.type === "live2d") return;
+function handleSpriteHover(event) {
+  if (character.behavior || character.type === "live2d") return;
+  const inside = !hitRegions || !event.isTrusted || hitRegions.hitsCharacter(event.clientX, event.clientY, false);
+  const entered = inside && !hoveringSprite;
+  hoveringSprite = inside;
+  if (!entered) return;
   if (settings.expressionMode !== "automatic" || conversationActive || dragStart || performance.now() < hoverReadyAt) return;
   hoverReadyAt = performance.now() + 10000;
   if (state === "idle") playTemporary("waving", 900);
-});
+}
+canvas.addEventListener("pointerenter", handleSpriteHover);
 window.addEventListener("pointerup", endDrag);
 function cancelDrag() {
   interactionTicket++;
   window.DesktopPetModel?.dragging(false);
   if (!dragStart) return;
-  const expression = dragStart.expression;
+  const { expression, pointerId } = dragStart;
   dragStart = null;
   didDrag = false;
   window.clearInterval(dragInterval);
   window.desktopPet.dragEnd();
   canvas.classList.remove("dragging");
+  if (canvas.hasPointerCapture?.(pointerId)) canvas.releasePointerCapture(pointerId);
+  if (behaviorController) {
+    behaviorController.setDragging(false);
+    behaviorController.idleAvailabilityChanged();
+    return;
+  }
   if (settings.expressionMode === "automatic") setState(conversationActive ? conversationAction : "idle");
   else if (expression) setStaticExpression(expression.state, expression.frame);
 }
 window.addEventListener("blur", cancelDrag);
 window.addEventListener("resize", applyPetLayout);
-window.addEventListener("pointercancel", cancelDrag);
+window.addEventListener("pointercancel", (event) => {
+  if (isDragPointer(event)) cancelDrag();
+});
+canvas.addEventListener("lostpointercapture", (event) => {
+  if (isDragPointer(event)) cancelDrag();
+});
 
 window.addEventListener("contextmenu", (event) => {
   if (speechBubble.contains(event.target)) return;
   event.preventDefault();
+  if (event.isTrusted && event.button === 2 && hitRegions && !hitRegions.hits(event.clientX, event.clientY, true)) return;
   window.desktopPet.showContextMenu();
 });
 
@@ -842,8 +974,17 @@ window.desktopPet.onAppStateUpdated(applyAppState);
 window.desktopPet.onPetMessage(handlePetMessage);
 
 let receivedChatUpdate = false;
+function updateBehaviorChat() {
+  const phase = behaviorChatPhase || (behaviorVoiceActive ? "speaking" : null);
+  behaviorController?.setChat(phase, phase === "speaking" ? behaviorChatExpression : null);
+  behaviorController?.idleAvailabilityChanged();
+}
+
 function updateReplyAvailability(chatState) {
   lastReplyButton.disabled = !chatState.canShowLastReply;
+  behaviorChatBusy = chatState.busy === true;
+  behaviorVoiceActive = ["preparing", "playing"].includes(chatState.voice?.status);
+  updateBehaviorChat();
 }
 window.desktopPet.onChatStateUpdated((chatState) => {
   receivedChatUpdate = true;

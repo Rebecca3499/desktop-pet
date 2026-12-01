@@ -45,7 +45,9 @@ function createModelHandler({ userData, sourceDir, getActiveCharacter }) {
         || url.search || request.method !== "GET") throw new Error();
       let bytes;
       let mime;
-      if (viewerFiles.has(url.pathname)) {
+      if (url.pathname === "/pet-hit-mask.js") {
+        bytes = readLocal(sourceDir, "pet-hit-mask.js", 16384); mime = "text/javascript";
+      } else if (viewerFiles.has(url.pathname)) {
         const [file, type] = viewerFiles.get(url.pathname);
         bytes = readLocal(path.join(sourceDir, "live2d"), file, 8 * 1024 * 1024); mime = type;
       } else if (url.pathname === "/core.js") {

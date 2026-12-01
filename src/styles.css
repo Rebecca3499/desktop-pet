@@ -152,8 +152,9 @@ body[data-companion-open="true"] #speech-panel { bottom: calc(var(--pet-height, 
   display: flex;
   align-items: center;
   gap: 5px;
-  pointer-events: auto;
+  pointer-events: none;
 }
+#pet-controls button:not(:disabled) { pointer-events: auto; }
 #last-reply { width: 30px; height: 30px; background: rgba(255, 255, 255, 0.95); border-radius: 6px; }
 #pet-menu { width: 30px; height: 30px; background: rgba(255, 255, 255, 0.95); border: 1px solid rgba(49, 110, 116, 0.25); border-radius: 6px; }
 #last-reply:disabled { visibility: hidden; }
@@ -212,7 +213,7 @@ body[data-companion-open="true"] #speech-panel { bottom: calc(var(--pet-height, 
   height: 30px;
   border-radius: 6px;
   background: rgba(255, 255, 255, 0.95);
-  pointer-events: auto;
+  pointer-events: none;
 }
 #voice-controls #voice-toggle { min-width: 30px; width: 30px; height: 30px; padding: 4px; border: 0; background: transparent; }
 #voice-controls #voice-status { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

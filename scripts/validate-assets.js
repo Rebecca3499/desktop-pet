@@ -1,5 +1,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
+const { normalizeBehavior } = require("../src/pet-behavior");
+const { readPack } = require("../src/character-import");
 
 const charactersDir = path.join(__dirname, "..", "assets", "characters");
 const requiredStates = [
@@ -28,10 +30,16 @@ function validateCharacter(folderName) {
   const characterDir = path.join(charactersDir, folderName);
   const manifestPath = path.join(characterDir, "character.json");
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  if (manifest.animation !== undefined) {
+    const pack = readPack(characterDir);
+    console.log(`Character OK: ${folderName} ${Object.keys(pack.manifest.animation.clips).length} animation clips, ${pack.missing.length} absent images use fallback`);
+    return;
+  }
   const spritePath = path.join(characterDir, manifest.sprite || "sprite.png");
   const sprite = fs.readFileSync(spritePath);
   const size = readPngSize(sprite);
   const frame = manifest.frame || {};
+  normalizeBehavior(manifest.behavior, manifest.states, frame);
   const expectedWidth = Number(frame.width) * Number(manifest.columns);
   const rowCount = Math.max(...Object.values(manifest.states || {}).map((state) => Number(state.row))) + 1;
   const expectedHeight = Number(frame.height) * rowCount;

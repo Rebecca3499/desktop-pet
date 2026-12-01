@@ -39,6 +39,8 @@ function loadPet(api = {}) {
   const window = {
     DesktopPetI18n: i18n,
     DesktopPetSpeechText: require("../src/speech-text"),
+    DesktopPetBehavior: require("../src/pet-behavior"),
+    DesktopPetAnimation: require("../src/animation-player"),
     desktopPet: { getAppState: () => new Promise(() => {}), onAppStateUpdated() {}, onPetMessage() {},
       getChatState: () => new Promise(() => {}), onChatStateUpdated() {},
       recordInteraction() {}, dragStart() {}, dragEnd() {}, beginSpeech: async () => 1,

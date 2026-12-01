@@ -26,6 +26,10 @@
   let replyMotionActive = false;
   let replyMotionAt = -Infinity;
   let metadata = { expressions: [], motions: {} };
+  let maskTimer;
+  let maskCanvas;
+  let maskContext;
+  let maskRequested = false;
 
   function notify(type, extra = {}) { parent.postMessage({ channel: CHANNEL, type, ...extra }, "*"); }
   function fit() {
@@ -103,6 +107,32 @@
     return y < 0.46 ? "head" : "greet";
   }
 
+  function watchHitMask(active) {
+    clearTimeout(maskTimer);
+    maskRequested = active;
+    if (!active) return;
+    function sample() {
+      if (!model || document.hidden) return;
+      try {
+        maskCanvas ||= document.createElement("canvas");
+        maskContext ||= maskCanvas.getContext("2d", { willReadFrequently: true });
+        const scale = 192 / Math.max(canvas.width, canvas.height, 1);
+        const width = Math.max(1, Math.round(canvas.width * Math.min(scale, 1)));
+        const height = Math.max(1, Math.round(canvas.height * Math.min(scale, 1)));
+        if (maskCanvas.width !== width || maskCanvas.height !== height) {
+          maskCanvas.width = width;
+          maskCanvas.height = height;
+        }
+        maskContext.clearRect(0, 0, width, height);
+        maskContext.drawImage(canvas, 0, 0, width, height);
+        const pixels = maskContext.getImageData(0, 0, width, height).data;
+        notify("hit-mask", { id: modelId, mask: window.DesktopPetHitMask.packAlpha(pixels, width, height) });
+      } catch { /* Keep pass-through when WebGL has no readable silhouette. */ }
+      maskTimer = setTimeout(sample, 100);
+    }
+    sample();
+  }
+
   function motion(group, index = 0, reply = false) {
     if (!automatic || !model || !Object.hasOwn(metadata.motions, group)) return false;
     if (!Number.isInteger(index) || index < 0 || index >= metadata.motions[group]) return false;
@@ -115,6 +145,7 @@
   }
 
   async function load(data) {
+    if (maskTimer != null) watchHitMask(false);
     const token = ++generation;
     modelId = data.id;
     automatic = data.automatic !== false;
@@ -240,17 +271,21 @@
       touch(data.kind);
     } else if (data.type === "locate" && Number.isSafeInteger(data.request)) {
       notify("location", { request: data.request, kind: locate(data.x, data.y) });
+    } else if (data.type === "watch-hit-mask") {
+      watchHitMask(data.active === true);
     }
   });
   window.addEventListener("resize", fit);
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
+      if (maskTimer != null) clearTimeout(maskTimer);
       cancelTouch(); stopMotions();
       mouthTarget = 0;
       application?.ticker.stop();
     } else {
       nextMotionAt = performance.now() + 45000;
       application?.ticker.start();
+      if (maskRequested) watchHitMask(true);
     }
   });
   notify("boot");

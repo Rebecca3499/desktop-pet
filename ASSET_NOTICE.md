@@ -12,3 +12,5 @@ template.
 The application source code is licensed under the MIT License. Artwork licensing
 can be replaced by adding or replacing character packs under `assets/characters/`.
 Each character pack should include `character.json`, `sprite.png`, and `preview.png`.
+
+The Arthur Prototype pack contains geometric test sprites created for this repository.

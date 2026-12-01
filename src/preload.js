@@ -74,6 +74,12 @@ contextBridge.exposeInMainWorld("desktopPet", {
   },
   recordInteraction: (kind) => ipcRenderer.send("record-interaction", kind),
   showContextMenu: () => ipcRenderer.send("show-context-menu"),
+  updatePetHitRegions: (scene) => ipcRenderer.send("pet-hit-regions", scene),
+  refreshPetHitPosition: () => ipcRenderer.send("pet-hit-position"),
+  setPetUIHeld: (held) => ipcRenderer.send("pet-ui-held", held),
+  onPetModelHitDemand: (callback) => {
+    ipcRenderer.on("pet-model-hit-demand", (_event, active) => callback(active));
+  },
   dragStart: () => ipcRenderer.send("drag-start"),
   dragMove: () => ipcRenderer.invoke("drag-move"),
   dragEnd: () => ipcRenderer.send("drag-end"),

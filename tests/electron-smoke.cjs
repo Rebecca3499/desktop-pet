@@ -51,6 +51,13 @@ const server = http.createServer((req, res) => {
     const payload = JSON.parse(body);
     requests.push(payload);
     const last = payload.messages.at(-1).content;
+    if (last === "Arthur behavior smoke") { streamResponse = res; return; }
+    if (last === "Animation format smoke") {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const event = { choices: [{ delta: { content: "[expression:happy] Animation reply" } }] };
+      res.end(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`);
+      return;
+    }
     if (last === "Streaming message" || last === "Stopped stream" || last === "Dismissed stream") {
       assert.equal(payload.stream, true);
       res.writeHead(200, { "content-type": "text/event-stream" });
@@ -110,6 +117,69 @@ async function screenshot(window, name) {
   await evaluate(window, () => document.fonts.ready.then(() => true));
   fs.mkdirSync(screenshots, { recursive: true });
   fs.writeFileSync(path.join(screenshots, `${name}.png`), (await window.webContents.capturePage()).toPNG());
+}
+
+async function smokeAnimationPack(pet, settings) {
+  const fixture = path.join(dataDir, "animation-fixture");
+  const existing = path.join(appRoot, "assets/characters/arthur-prototype");
+  for (const [name, source] of [["frames/idle/0001.png", "preview.png"], ["sheets/reply.png", "sprite.png"]]) {
+    const destination = path.join(fixture, name);
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    fs.copyFileSync(path.join(existing, source), destination);
+  }
+  fs.writeFileSync(path.join(fixture, "character.json"), JSON.stringify({
+    schemaVersion: 2, name: "Animation Format Fixture", frame: { width: 128, height: 150 },
+    animation: { clips: {
+      idle: { source: { type: "sequence", files: ["frames/idle/0001.png"] }, fps: 5 },
+      walk: { source: { type: "sheet", file: "sheets/reply.png", columns: 3, row: 6, frames: 3 }, fps: 6, loop: "ping-pong" },
+      happy: { source: { type: "sheet", file: "sheets/reply.png", columns: 3, row: 2, frames: 3 }, fps: 5, loop: "once" },
+      sleep: { source: { type: "sequence", files: ["frames/sleep/0001.png"] } },
+    } },
+  }));
+  const picker = dialog.showOpenDialog;
+  dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [fixture] });
+  try {
+    await evaluate(settings, () => { document.querySelector("#tab-character").click(); document.querySelector("#import-folder").click(); });
+    await until(() => evaluate(settings, () => !document.querySelector("#import-preview").hidden && document.querySelector("#import-image").complete), "animation preview placeholder loaded during import");
+    await evaluate(settings, () => document.querySelector("#confirm-import").click());
+  } finally { dialog.showOpenDialog = picker; }
+  const imported = await until(async () => (await evaluate(settings, () => window.desktopPet.getChatState())).characters
+    .find(({ name }) => name === "Animation Format Fixture"), "animation pack installed");
+  await evaluate(pet, (id) => window.desktopPet.setSettings({ characterId: id }), imported.id);
+  await until(() => evaluate(pet, (id) => character.id === id && animationPlayer && state === "idle"
+    && ctx.getImageData(0, 0, canvas.width, canvas.height).data.some((value, index) => index % 4 === 3 && value), imported.id), "sequence draws in the desktop window");
+  const reply = await evaluate(pet, () => window.desktopPet.sendChatMessage("Animation format smoke"));
+  assert.equal(reply.ok, true);
+  await until(() => evaluate(pet, () => state === "happy" && speechBubble.textContent === "Animation reply"), "mock reply selects animated emotion");
+  await evaluate(pet, () => document.querySelector("#bubble-dismiss").click());
+  await until(() => evaluate(pet, () => state === "idle"), "dismissing reply restores idle");
+
+  (await menuFromButton(pet)).items.find((item) => item.id === "animation-preview").click();
+  const preview = await findWindow("animation-preview.html");
+  try {
+    await until(() => evaluate(preview, () => document.querySelector("#status").dataset.kind === "sequence"), "preview shows PNG sequence");
+    assert.equal(await evaluate(preview, () => typeof window.desktopPet), "undefined");
+    const selectState = (name) => {
+      const select = document.querySelector("#state");
+      select.value = name;
+      select.dispatchEvent(new Event("change"));
+    };
+    await evaluate(preview, selectState, "sleep");
+    await until(() => evaluate(preview, () => document.querySelector("#status").textContent.includes("sleep → idle")), "absent state falls back in preview");
+    await evaluate(preview, selectState, "walk");
+    await until(() => evaluate(preview, () => document.querySelector("#status").dataset.kind === "sheet"), "preview shows sheet row");
+    await evaluate(preview, () => {
+      const speed = document.querySelector("#speed"); speed.value = "2"; speed.dispatchEvent(new Event("input"));
+      document.querySelector("#pause").click();
+    });
+    const pausedFrame = await evaluate(preview, () => document.querySelector("#frame-info").textContent);
+    await delay(300);
+    assert.equal(await evaluate(preview, () => document.querySelector("#frame-info").textContent), pausedFrame);
+    assert.equal(await evaluate(preview, () => document.querySelector("#rate").value), "2×");
+    await screenshot(preview, "animation-preview");
+    assert.deepEqual(await evaluate(preview, () => window.smokeErrors), []);
+    assert.equal(await evaluate(pet, () => state), "idle");
+  } finally { preview.destroy(); }
 }
 
 async function run() {
@@ -802,8 +872,9 @@ async function run() {
   dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path.join(__dirname, "../assets/characters/default")] });
   await evaluate(settings, () => { document.querySelector("#tab-character").click(); document.querySelector("#import-folder").click(); });
   await until(() => evaluate(settings, () => !document.querySelector("#import-preview").hidden), "import preview");
+  const beforeImportCount = (await evaluate(settings, () => window.desktopPet.getChatState())).characters.length;
   await evaluate(settings, () => document.querySelector("#confirm-import").click());
-  await until(() => evaluate(settings, () => document.querySelectorAll(".character-card").length === 3), "installed character visible");
+  await until(() => evaluate(settings, (count) => document.querySelectorAll(".character-card").length === count + 1, beforeImportCount), "installed character visible");
   const imported = (await evaluate(settings, () => window.desktopPet.getChatState())).characters.find((item) => item.imported);
   assert.ok(imported);
   await evaluate(pet, (id) => window.desktopPet.setSettings({ characterId: id }), imported.id);
@@ -812,10 +883,57 @@ async function run() {
   dialog.showMessageBox = async () => ({ response: 1 });
   const removed = await evaluate(settings, (id) => window.desktopPet.removeCharacterImport(id), imported.id);
   assert.equal(removed.ok, true);
-  assert.equal(removed.characters.length, 2);
+  assert.equal(removed.characters.length, beforeImportCount);
   assert.equal(fs.existsSync(path.join(dataDir, "characters", imported.id)), false);
   dialog.showOpenDialog = originalPicker;
   dialog.showMessageBox = originalDialog;
+  const prototypePrevious = await evaluate(pet, async () => {
+    const { scale, expressionMode, assistant, tts } = (await window.desktopPet.getAppState()).settings;
+    window.desktopPet.setSettings({ characterId: "arthur-prototype", scale: 1, expressionMode: "automatic",
+      assistant: { stream: true }, tts: { enabled: false } });
+    return { scale, expressionMode, assistant: { stream: assistant.stream }, tts: { enabled: tts.enabled } };
+  });
+  await until(() => evaluate(pet, () => character.id === "arthur-prototype" && spriteImage && state === "idle"), "prototype ready");
+  assert.equal(await evaluate(pet, () => canvas.getBoundingClientRect().height), 150);
+  await screenshot(pet, "arthur-standing");
+  const gesture = (region, cursor, type = "click") => {
+    const rect = canvas.getBoundingClientRect();
+    const point = { pointerId: 12, button: 0, clientX: rect.left + rect.width * 0.5, clientY: rect.top + rect.height * region,
+      screenX: cursor.x, screenY: cursor.y };
+    canvas.dispatchEvent(new PointerEvent("pointerdown", point));
+    if (type === "drag") canvas.dispatchEvent(new PointerEvent("pointermove", { ...point, screenX: cursor.x + 12 }));
+    else window.dispatchEvent(new PointerEvent("pointerup", point));
+    return state;
+  };
+  assert.equal(await evaluate(pet, gesture, 0.24, screen.getCursorScreenPoint()), "headPat");
+  await until(() => evaluate(pet, () => state === "idle"), "head pat returns to standing");
+  await evaluate(pet, gesture, 0.78, screen.getCursorScreenPoint());
+  await until(() => evaluate(pet, () => DesktopPetCompanionInput.isOpen()), "body click opens inline input");
+  streamResponse = null;
+  await evaluate(pet, () => {
+    const input = document.querySelector("#companion-text");
+    input.value = "Arthur behavior smoke";
+    input.dispatchEvent(new Event("input"));
+    document.querySelector("#companion-input").requestSubmit();
+  });
+  await until(() => streamResponse && evaluate(pet, () => state === "thinking"), "prototype thinks while awaiting the mock model");
+  await screenshot(pet, "arthur-thinking");
+  const grabPoint = screen.getCursorScreenPoint();
+  assert.equal(await evaluate(pet, gesture, 0.78, grabPoint, "drag"), "dragging");
+  streamResponse.writeHead(200, { "content-type": "text/event-stream" });
+  streamResponse.write('data: {"choices":[{"delta":{"content":"Prototype reply"}}]}\n\n');
+  await until(() => evaluate(pet, () => speechBubble.textContent === "Prototype reply" && state === "dragging"), "dragging wins over the streamed reply");
+  await evaluate(pet, ({ x, y }) => window.dispatchEvent(new PointerEvent("pointerup", { pointerId: 12, screenX: x, screenY: y })), grabPoint);
+  await until(() => evaluate(pet, () => state === "speaking" && !DesktopPetCompanionInput.isOpen()), "release resumes speaking without opening input");
+  streamResponse.end('data: [DONE]\n\n');
+  await until(() => evaluate(pet, () => !bubbleStreaming && state === "speaking"), "completed reply remains visible");
+  await screenshot(pet, "arthur-speaking");
+  await evaluate(pet, () => document.querySelector("#bubble-dismiss").click());
+  await until(() => evaluate(pet, () => state === "idle"), "closing reply returns prototype to standing");
+  await smokeAnimationPack(pet, settings);
+  await evaluate(pet, (previous) => window.desktopPet.setSettings({ ...previous, characterId: "default" }), prototypePrevious);
+  await until(() => evaluate(pet, () => character.id === "default" && spriteImage?.src.includes("/default/")), "Default restored after prototype");
+
   await evaluate(settings, () => window.desktopPet.saveChatConfig({ rememberHistory: true }));
   await send("Remember this message");
   // Exercise all setting tabs at the supported minimum window size.
@@ -899,7 +1017,7 @@ async function run() {
   for (const window of [pet, settings, chat, quick]) {
     assert.deepEqual(await evaluate(window, () => window.smokeErrors), []);
   }
-  console.log("Electron smoke PASS: startup, canvas, resizing, position recovery, single instance, drafts, validation, settings tabs, streaming, stop, long replies, bubble selection/pin/dismiss/recall, relationship settings, shared memory save/context/disable/delete, touch responses, manual drag restoration, conversation holds, deferred reminders, context isolation, languages, click-only, voice lifecycle/GET/playback errors, import/preview/remove and optional history.");
+  console.log("Electron smoke PASS: startup, canvas, resizing, position recovery, single instance, drafts, validation, settings tabs, streaming, stop, long replies, bubble selection/pin/dismiss/recall, relationship settings, shared memory save/context/disable/delete, touch responses, manual drag restoration, conversation holds, deferred reminders, context isolation, languages, click-only, voice lifecycle/GET/playback errors, import/preview/remove, optional history, Arthur prototype behavior, PNG sequences, sprite sheets, emotion playback and developer preview.");
 }
 
 const watchdog = setTimeout(() => { console.error("Electron smoke timed out"); app.exit(1); }, 120000);

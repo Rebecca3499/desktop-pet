@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en-US">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' file:; base-uri 'none'; form-action 'none'" />
+    <title>Animation Preview</title>
+    <link rel="stylesheet" href="./fonts.css" />
+    <link rel="stylesheet" href="./animation-preview.css" />
+    <script defer src="./animation-player.js"></script>
+    <script defer src="./animation-preview.js"></script>
+  </head>
+  <body>
+    <header><h1 id="title">Animation Preview</h1><button id="reload" type="button">Reload assets</button></header>
+    <div class="controls">
+      <label><span id="character-label">Character</span><select id="character"></select></label>
+      <label><span id="state-label">State</span><select id="state"></select></label>
+      <label class="speed"><span id="speed-label">Speed</span><output id="rate" for="speed">1×</output>
+        <input id="speed" type="range" min="0.25" max="4" step="0.05" value="1" />
+      </label>
+    </div>
+    <div class="stage">
+      <div class="frame"><canvas id="preview" width="480" height="400" role="img" aria-label="Animation preview"></canvas><span class="origin" aria-hidden="true"></span></div>
+    </div>
+    <footer>
+      <div class="actions"><button id="pause" type="button">Pause</button><button id="replay" type="button">Replay</button></div>
+      <div class="readout"><p id="status" role="status">Loading…</p><p id="frame-info" aria-live="off"></p></div>
+    </footer>
+  </body>
+</html>

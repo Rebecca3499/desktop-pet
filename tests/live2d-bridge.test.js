@@ -14,8 +14,10 @@ function setup() {
   let connections = 0;
   const context = vm.createContext({
     document: { querySelector: selector => selector === "#model-stage" ? stage : status, createElement: () => frame },
-    window: { DesktopPetI18n: { t: key => key }, addEventListener: (event, callback) => { events[event] = callback; },
-      desktopPet: { getLive2DRuntime: async () => ({ ready: true }), onModelAction: callback => { events.action = callback; } } },
+    window: { DesktopPetI18n: { t: key => key }, DesktopPetHitMask: require("../src/pet-hit-mask"),
+      addEventListener: (event, callback) => { events[event] = callback; },
+      desktopPet: { getLive2DRuntime: async () => ({ ready: true }), onModelAction: callback => { events.action = callback; },
+        onPetModelHitDemand: (callback) => { events.maskDemand = callback; } } },
     setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
     AudioContext: class {
       resume() { return new Promise(resolve => { resume = resolve; }); }
@@ -38,6 +40,23 @@ test("model readiness replays only the latest expression and current attention",
   assert.deepEqual(ui.sent.map(message => message.type), ["load", "options", "expression", "presence"]);
   assert.equal(ui.sent.find(message => message.type === "expression").index, 4);
   assert.equal(ui.sent.at(-1).state, "thinking");
+});
+
+test("silhouette watching survives model startup and accepts only current, requested masks", async () => {
+  const ui = setup();
+  await ui.api.apply({ id: "sample", type: "live2d" }, { expressionMode: "automatic" });
+  ui.events.maskDemand(true);
+  ui.message("boot"); ui.message("loaded");
+  assert.equal(ui.sent.at(-1).type, "watch-hit-mask");
+  const mask = { width: 1, height: 1, bits: Uint8Array.of(1) };
+  ui.message("hit-mask", { id: "stale", mask });
+  assert.equal(ui.api.hitMask(), null);
+  ui.message("hit-mask", { id: "sample", mask });
+  assert.equal(ui.api.hitMask(), mask);
+  ui.events.maskDemand(false);
+  assert.equal(ui.sent.at(-1).active, false);
+  ui.message("hit-mask", { id: "sample", mask });
+  assert.equal(ui.api.hitMask(), null);
 });
 
 test("hit queries accept only known regions and are cancelled on replacement or character switch", async () => {

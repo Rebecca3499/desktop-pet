@@ -26,18 +26,24 @@ const { companionBounds } = require("./companion-layout");
 const { normalizePlacement, fitBounds, capturePlacement, defaultBounds, restorePlacement } = require("./window-placement");
 const { modelsEndpoint, readModelList } = require("./model-list");
 const { readPack, installPack } = require("./character-import");
+const { normalizeBehavior, displaySize: characterDisplaySize, isMovement } = require("./pet-behavior");
+const { safePngPath, normalizeAnimation, animationFiles, animationStates } = require("./animation-config");
+const { createMouseGate } = require("./pet-mouse-gate");
 const { pathToFileURL } = require("node:url");
 const { readLive2DPack, installLive2DPack } = require("./live2d-import");
 const live2dHost = require("./live2d-host");
 
 protocol?.registerSchemesAsPrivileged([{ scheme: "pet-live2d", privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } }]);
 
-const BASE_SIZE = { width: 192, height: 208 };
 const BUBBLE_HEIGHT = 160;
 const MIN_BUBBLE_WIDTH = 320;
 let companionInputOpen = false;
 const DEFAULT_CHARACTER_ID = "default";
 const CHARACTERS_DIR = path.join(__dirname, "..", "assets", "characters");
+const PLACEHOLDER_ID = "arthur-prototype";
+const devMode = process.argv?.includes("--dev") === true;
+const mouseThroughSupported = process.platform !== "linux" || (process.env?.XDG_SESSION_TYPE !== "wayland"
+  && app.commandLine?.getSwitchValue("ozone-platform") !== "wayland");
 const SIZE_PRESETS = [0.75, 1, 1.25, 1.5, 1.75, 2];
 const MINUTE_MS = 60 * 1000;
 const DEFAULT_SETTINGS = {
@@ -115,9 +121,11 @@ let mainWindow;
 let chatWindow;
 let quickChatWindow;
 let companionSettingsWindow;
+let animationPreviewWindow;
 let settings = { ...DEFAULT_SETTINGS };
 let profile = { ...DEFAULT_PROFILE };
 let dragSnapshot = null;
+let petMouseGate;
 let restReminderTimer = null;
 let focusSession = null;
 let chatHistory = [];
@@ -191,6 +199,7 @@ function keepAuxiliaryWindowsVisible() {
 function restorePetPlacement() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   dragSnapshot = null;
+  petMouseGate?.setDragging(false);
   const primary = screen.getPrimaryDisplay().workArea;
   mainWindow.setBounds(restorePlacement(petPlacement, displaySize(), screen.getAllDisplays().map((display) => display.workArea), primary));
   keepAuxiliaryWindowsVisible();
@@ -212,6 +221,7 @@ function showPet() {
   clearTimeout(displayTimer);
   displayTimer = null;
   dragSnapshot = null;
+  petMouseGate?.setDragging(false);
   const bounds = mainWindow.getBounds();
   mainWindow.setBounds(fitBounds(bounds, screen.getDisplayMatching(bounds).workArea));
   if (mainWindow.isMinimized()) mainWindow.restore();
@@ -263,8 +273,10 @@ async function previewCharacterImport(event, kind) {
     const pack = (live2d ? readLive2DPack : readPack)(result.filePaths[0], (bytes) => !nativeImage.createFromBuffer(bytes).isEmpty());
     const token = require("node:crypto").randomUUID();
     pendingImport = { pack, token, sender: event.sender.id, expires: Date.now() + 600000 };
+    const previewImage = pack.files[pack.manifest.preview];
     return { token, name: pack.manifest.name, description: pack.manifest.description, type: pack.manifest.type || "sprite",
-      preview: live2d ? "" : `data:image/png;base64,${pack.files[pack.manifest.preview].toString("base64")}` };
+      preview: live2d ? "" : previewImage ? `data:image/png;base64,${previewImage.toString("base64")}`
+        : publicAssetPath("characters", PLACEHOLDER_ID, "preview.png") };
   } catch { return { error: "invalid_pack" }; }
 }
 
@@ -395,18 +407,31 @@ function publicAssetPath(...segments) {
   return ["..", "assets", ...segments].map(encodeURIComponent).join("/");
 }
 
-function normalizeCharacterPack(rawPack, folderName) {
+function normalizeCharacterPack(rawPack, folderName, importedRoot) {
   const id = typeof rawPack.id === "string" && rawPack.id.trim() ? rawPack.id.trim() : folderName;
   const name = typeof rawPack.name === "string" && rawPack.name.trim() ? rawPack.name.trim() : id;
   const description = typeof rawPack.description === "string" ? rawPack.description : "";
-  const sprite = isSafeAssetName(rawPack.sprite) ? rawPack.sprite : "sprite.png";
-  const preview = isSafeAssetName(rawPack.preview) ? rawPack.preview : "preview.png";
   const frame = {
     width: Number(rawPack.frame?.width) || 768,
     height: Number(rawPack.frame?.height) || 832,
   };
+  const animation = normalizeAnimation(rawPack.animation, rawPack.frame);
   const columns = Number(rawPack.columns) || 8;
-  const states = rawPack.states && typeof rawPack.states === "object" ? rawPack.states : {};
+  const legacyStates = rawPack.states && typeof rawPack.states === "object" ? rawPack.states : {};
+  const states = animation ? animationStates(animation, legacyStates) : legacyStates;
+  const root = importedRoot || path.join(CHARACTERS_DIR, folderName);
+  const assetUrl = (file) => importedRoot ? pathToFileURL(path.join(root, file)).href
+    : publicAssetPath("characters", folderName, ...file.split("/"));
+  const sprite = animation ? (safePngPath(rawPack.sprite) ? rawPack.sprite : (Object.keys(legacyStates).length ? "sprite.png" : null))
+    : (isSafeAssetName(rawPack.sprite) ? rawPack.sprite : "sprite.png");
+  const preview = safePngPath(rawPack.preview) ? rawPack.preview : "preview.png";
+  const previewExists = !animation || fs.existsSync(path.join(root, preview));
+  const defaultBehavior = { height: 150, headFraction: 0.54,
+    animations: { pat: "headPat", drag: "dragged", thinking: "thinking", speaking: "speaking" },
+    patDuration: 900, idleDelay: [75000, 120000], idleActions: [] };
+  if (animation) {
+    defaultBehavior.height = Math.max(64, Math.min(150, Math.floor(1024 * frame.height / frame.width)));
+  }
   const automaticActions = Array.isArray(rawPack.automaticActions)
     ? rawPack.automaticActions.filter((stateName) => states[stateName])
     : [];
@@ -424,12 +449,16 @@ function normalizeCharacterPack(rawPack, folderName) {
     frame,
     columns,
     states,
+    behavior: normalizeBehavior(rawPack.behavior, states, frame) || (animation ? defaultBehavior : null),
     automaticActions,
     clickActions,
     staticExpressions,
-    spritePath: publicAssetPath("characters", folderName, sprite),
-    previewPath: publicAssetPath("characters", folderName, preview),
-    absoluteSpritePath: path.join(CHARACTERS_DIR, folderName, sprite),
+    spritePath: sprite ? assetUrl(sprite) : null,
+    previewPath: previewExists ? assetUrl(preview) : publicAssetPath("characters", PLACEHOLDER_ID, "preview.png"),
+    absoluteSpritePath: animation && previewExists ? path.join(root, preview)
+      : sprite ? path.join(root, sprite) : path.join(CHARACTERS_DIR, PLACEHOLDER_ID, "preview.png"),
+    ...(animation && { legacyStates, animation: { ...animation,
+      urls: Object.fromEntries(animationFiles(animation).map((file) => [file, assetUrl(file)])) } }),
   };
 }
 
@@ -463,10 +492,7 @@ function listCharacterPacks() {
             motions: raw.motions && typeof raw.motions === "object" ? raw.motions : {},
           };
         }
-        const pack = normalizeCharacterPack(raw, id);
-        return { ...pack, id, imported: true, absoluteSpritePath: path.join(root, raw.sprite),
-          spritePath: pathToFileURL(path.join(root, raw.sprite)).href,
-          previewPath: pathToFileURL(path.join(root, raw.preview)).href };
+        return { ...normalizeCharacterPack(raw, id, root), id, imported: true };
       } catch { return null; }
     }).filter(Boolean);
   } catch { /* No imported characters yet. */ }
@@ -484,7 +510,7 @@ function listCharacterPacks() {
 
 function getCharacterPack(characterId = settings.characterId) {
   const packs = listCharacterPacks();
-  return packs.find((pack) => pack.id === characterId) || packs[0] || null;
+  return packs.find((pack) => pack.id === characterId) || packs.find((pack) => pack.id === DEFAULT_CHARACTER_ID) || packs[0] || null;
 }
 
 function publicSettings() {
@@ -506,6 +532,7 @@ function publicSettings() {
 
 function appState() {
   return {
+    mouseThroughSupported,
     speechGeneration,
     language: settings.language,
     resolvedLanguage: activeLanguage(),
@@ -845,9 +872,11 @@ function nearestScale(scale) {
 }
 
 function displaySize(scale = settings.scale) {
+  const pack = getCharacterPack();
+  const size = characterDisplaySize(pack?.behavior, pack?.frame);
   return {
-    width: Math.max(MIN_BUBBLE_WIDTH, Math.round(BASE_SIZE.width * scale)),
-    height: Math.round(BASE_SIZE.height * scale) + BUBBLE_HEIGHT + (companionInputOpen ? 88 : 0),
+    width: Math.max(MIN_BUBBLE_WIDTH, Math.round(size.width * scale)),
+    height: Math.round(size.height * scale) + BUBBLE_HEIGHT + (companionInputOpen ? 88 : 0),
   };
 }
 
@@ -896,6 +925,7 @@ function createWindow() {
   });
 
   protectWindow(mainWindow, "index.html");
+  if (mouseThroughSupported) attachPetMouseGate(mainWindow);
   mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   enableInputMenu(mainWindow);
   mainWindow.loadFile(path.join(__dirname, "index.html"));
@@ -908,6 +938,21 @@ function createWindow() {
   mainWindow.webContents.on("did-start-loading", () => stopVoice());
 }
 
+function attachPetMouseGate(win) {
+  const gate = createMouseGate({ win, cursor: () => screen.getCursorScreenPoint(),
+    demandModelMask: (active) => {
+      if (!win.webContents.isDestroyed()) win.webContents.send("pet-model-hit-demand", active);
+    } });
+  petMouseGate = gate;
+  gate.setVisible(false);
+  const syncVisibility = () => gate.setVisible(win.isVisible() && !win.isMinimized());
+  for (const event of ["show", "hide", "minimize", "restore"]) win.on(event, syncVisibility);
+  for (const event of ["move", "resize"]) win.on(event, gate.refresh);
+  win.on("closed", () => { gate.dispose(); if (petMouseGate === gate) petMouseGate = null; });
+  win.webContents.on("render-process-gone", gate.reset);
+  win.webContents.on("did-start-navigation", (details) => { if (details.isMainFrame) gate.reset(); });
+}
+
 function protectWindow(window, page) {
   const localUrl = pathToFileURL(path.join(__dirname, page)).href;
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
@@ -918,6 +963,35 @@ function protectWindow(window, page) {
     if (!allowed) event.preventDefault();
   });
   window.webContents.on("will-attach-webview", (event) => event.preventDefault());
+}
+
+function openAnimationPreview() {
+  if (!devMode) return;
+  if (animationPreviewWindow && !animationPreviewWindow.isDestroyed()) {
+    animationPreviewWindow.show();
+    animationPreviewWindow.focus();
+    return;
+  }
+  animationPreviewWindow = new BrowserWindow({
+    width: 740, height: 640, minWidth: 420, minHeight: 460,
+    title: t("menu.animationPreview"), backgroundColor: "#f2f5f9", autoHideMenuBar: true,
+    webPreferences: { preload: path.join(__dirname, "animation-preview-preload.js"), sandbox: true,
+      contextIsolation: true, nodeIntegration: false },
+  });
+  protectWindow(animationPreviewWindow, "animation-preview.html");
+  animationPreviewWindow.loadFile(path.join(__dirname, "animation-preview.html"));
+}
+
+function animationPreviewCatalog(event) {
+  const contents = animationPreviewWindow?.webContents;
+  if (!devMode || !contents || event.sender !== contents || event.senderFrame !== contents.mainFrame
+    || event.senderFrame.url !== pathToFileURL(path.join(__dirname, "animation-preview.html")).href) {
+    throw new Error("Unauthorized animation preview window");
+  }
+  const packs = listCharacterPacks().filter((pack) => pack.type !== "live2d")
+    .map(({ id, name, frame, columns, states, legacyStates, animation, spritePath }) =>
+      ({ id, name, frame, columns, states, legacyStates, animation, spritePath }));
+  return { packs, characterId: settings.characterId, language: activeLanguage() };
 }
 
 function enableInputMenu(window) {
@@ -1698,7 +1772,7 @@ async function sendChatMessage(_event, rawText, context) {
   broadcastChatState();
 
   const presentation = { source: "chat", presentationId: request.presentationId };
-  sendPetMessage(t("pet.thinking"), pickAvailableAction(["review", "idle"]), { ...presentation, speak: false, streaming: true });
+  sendPetMessage(t("pet.thinking"), pickAvailableAction(["review", "idle"]), { ...presentation, phase: "thinking", speak: false, streaming: true });
   try {
     const result = await requestAssistantReply(text, request.controller, (reply, action) => {
       if (chatRequest !== request) return;
@@ -1707,7 +1781,7 @@ async function sendChatMessage(_event, rawText, context) {
       if (!request.lastProgress || now - request.lastProgress >= 60) {
         request.lastProgress = now;
         broadcastChatState();
-        sendPetMessage(bubblePreview(reply), action && action !== request.action ? action : "", { ...presentation, speak: false, streaming: true });
+        sendPetMessage(bubblePreview(reply), action && action !== request.action ? action : "", { ...presentation, phase: "speaking", speak: false, streaming: true });
         if (action) request.action = action;
       }
     });
@@ -1720,6 +1794,7 @@ async function sendChatMessage(_event, rawText, context) {
     const assistantMessage = addChatMessage("assistant", reply, !result.ok);
     sendPetMessage(reply, result.action, {
       ...presentation,
+      phase: result.ok ? "speaking" : null,
       speak: result.ok,
       replyMotion: result.ok ? replyMotionFor(result.action) : null,
       serviceNotice: !result.ok,
@@ -2192,6 +2267,7 @@ function showContextMenu() {
     },
     { type: "separator" },
     { label: t("menu.resetPosition"), click: resetPosition },
+    ...(devMode ? [{ id: "animation-preview", label: t("menu.animationPreview"), click: openAnimationPreview }] : []),
     { label: t("menu.quit"), accelerator: "CommandOrControl+Q", click: () => app.quit() },
   ]);
 
@@ -2203,6 +2279,7 @@ function resetPosition() {
   const size = displaySize();
   const primary = screen.getPrimaryDisplay().workArea;
   dragSnapshot = null;
+  petMouseGate?.setDragging(false);
   mainWindow.setBounds(defaultBounds(size, primary));
   savePlacement();
 }
@@ -2212,7 +2289,10 @@ function beginDrag() {
   dragSnapshot = {
     pointer: screen.getCursorScreenPoint(),
     bounds: mainWindow.getBounds(),
+    useMovementThreshold: Boolean(getCharacterPack()?.behavior),
+    moved: false,
   };
+  petMouseGate?.setDragging(true);
 }
 
 function moveDrag() {
@@ -2220,6 +2300,10 @@ function moveDrag() {
   const pointer = screen.getCursorScreenPoint();
   const dx = pointer.x - dragSnapshot.pointer.x;
   const dy = pointer.y - dragSnapshot.pointer.y;
+  if (dragSnapshot.useMovementThreshold && !dragSnapshot.moved) {
+    if (!isMovement(dx, dy)) return { dx, dy };
+    dragSnapshot.moved = true;
+  }
   mainWindow.setPosition(
     Math.round(dragSnapshot.bounds.x + dx),
     Math.round(dragSnapshot.bounds.y + dy),
@@ -2230,6 +2314,7 @@ function moveDrag() {
 
 function endDrag() {
   dragSnapshot = null;
+  petMouseGate?.setDragging(false);
   if (!mainWindow || mainWindow.isDestroyed()) return;
   const bounds = mainWindow.getBounds();
   mainWindow.setBounds(fitBounds(bounds, screen.getDisplayMatching(bounds).workArea));
@@ -2239,7 +2324,9 @@ function endDrag() {
 
 function iconImage() {
   const sprite = getCharacterPack()?.absoluteSpritePath || "";
-  return nativeImage.createFromPath(sprite).resize({ width: 32, height: 32 });
+  const icon = nativeImage.createFromPath(sprite);
+  return (icon.isEmpty?.() ? nativeImage.createFromPath(path.join(__dirname, "..", "build", "icon.png")) : icon)
+    .resize({ width: 32, height: 32 });
 }
 
 function setApplicationMenu() {
@@ -2286,6 +2373,7 @@ if (ownsInstance) app.whenReady().then(() => {
     return callback(event, ...args);
   });
   const on = (channel, callback) => ipcMain.on(channel, (event, ...args) => { if (trusted(event)) callback(event, ...args); });
+  if (devMode) ipcMain.handle("get-animation-preview", animationPreviewCatalog);
   handle("get-live2d-runtime", () => ({ ready: live2dHost.runtimeReady(app.getPath("userData")) }));
   handle("import-live2d-runtime", importLive2DRuntime);
   handle("perform-model-action", performModelAction);
@@ -2325,9 +2413,13 @@ if (ownsInstance) app.whenReady().then(() => {
   on("open-quick-chat-window", createQuickChatWindow);
   on("open-companion-settings", (_event, tab) => createCompanionSettingsWindow(tab));
   on("show-context-menu", showContextMenu);
-  on("drag-start", beginDrag);
-  handle("drag-move", moveDrag);
-  on("drag-end", endDrag);
+  const fromPet = (event) => event.sender === mainWindow?.webContents;
+  on("pet-hit-regions", (event, data) => { if (fromPet(event)) petMouseGate?.update(data); });
+  on("pet-hit-position", (event) => { if (fromPet(event)) petMouseGate?.refresh(); });
+  on("pet-ui-held", (event, held) => { if (fromPet(event) && typeof held === "boolean") petMouseGate?.setUIHeld(held); });
+  on("drag-start", (event) => { if (fromPet(event)) beginDrag(); });
+  handle("drag-move", (event) => fromPet(event) ? moveDrag() : { dx: 0, dy: 0 });
+  on("drag-end", (event) => { if (fromPet(event)) endDrag(); });
 
   if (process.platform === "darwin") {
     app.dock.hide();

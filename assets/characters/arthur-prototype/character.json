@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "id": "arthur-prototype",
+  "name": "Arthur Prototype",
+  "description": "Geometric placeholders for behavior and animation testing.",
+  "sprite": "sprite.png",
+  "preview": "preview.png",
+  "frame": { "width": 128, "height": 150 },
+  "columns": 3,
+  "states": {
+    "idle": { "row": 0, "frames": 1, "interval": 1000 },
+    "sitting": { "row": 1, "frames": 1, "interval": 1000 },
+    "headPat": { "row": 2, "frames": 3, "interval": 240 },
+    "dragging": { "row": 3, "frames": 2, "interval": 320 },
+    "thinking": { "row": 4, "frames": 3, "interval": 400 },
+    "speaking": { "row": 5, "frames": 3, "interval": 230 },
+    "running": { "row": 6, "frames": 3, "interval": 130 },
+    "runningLeft": { "row": 6, "frames": 3, "interval": 130 },
+    "runningRight": { "row": 6, "frames": 3, "interval": 130 },
+    "waving": { "row": 2, "frames": 3, "interval": 240 },
+    "jumping": { "row": 3, "frames": 2, "interval": 320 },
+    "review": { "row": 4, "frames": 3, "interval": 400 },
+    "failed": { "row": 0, "frames": 1, "interval": 1000 }
+  },
+  "behavior": {
+    "height": 150,
+    "headFraction": 0.54,
+    "animations": { "pat": "headPat", "drag": "dragging", "thinking": "thinking", "speaking": "speaking" },
+    "patDuration": 720,
+    "idleDelay": [75000, 120000],
+    "idleActions": [{ "state": "sitting", "duration": 8500 }]
+  }
+}

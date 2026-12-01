@@ -4,11 +4,15 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const rig = require("../src/live2d/rig");
+const hitMask = require("../src/pet-hit-mask");
 
 async function viewer() {
   const events = {}, updates = {}, messages = [], motions = [], values = {}, expressions = [];
   let now = 100, stops = 0;
   let alpha = 255;
+  const timers = new Map();
+  let nextTimer = 0;
+  let silhouetteReads = 0;
   const internal = { width: 100, height: 200,
     coreModel: { getModel: () => ({ parameters: { ids: ["PARAM_ANGLE_Z", "PARAM_MOUTH_OPEN_Y"] } }),
       setParameterValueById: (id, value) => { values[id] = value; }, addParameterValueById: (id, value) => { values[id] = value; } },
@@ -25,8 +29,14 @@ async function viewer() {
   const parent = { postMessage: message => messages.push(message) };
   const context = vm.createContext({ parent, innerWidth: 200, innerHeight: 400, devicePixelRatio: 1,
     performance: { now: () => now },
-    document: { hidden: false, querySelector: () => ({ width: 200, height: 400 }), addEventListener: (name, callback) => { events[name] = callback; } },
-    window: { Live2DCubismCore: {}, DesktopPetRig: { ...rig, measure: () => ({ width: 100, height: 200 }) },
+    document: { hidden: false, querySelector: () => ({ width: 200, height: 400 }), addEventListener: (name, callback) => { events[name] = callback; },
+      createElement: () => ({ getContext: () => ({ clearRect() {}, drawImage() {}, getImageData: (x, y, width, height) => {
+        silhouetteReads++;
+        return { data: new Uint8Array(width * height * 4).fill(alpha) };
+      } }) }) },
+    setTimeout(callback, delay) { timers.set(++nextTimer, { callback, delay }); return nextTimer; },
+    clearTimeout(id) { timers.delete(id); },
+    window: { Live2DCubismCore: {}, DesktopPetHitMask: hitMask, DesktopPetRig: { ...rig, measure: () => ({ width: 100, height: 200 }) },
       addEventListener: (name, callback) => { events[name] = callback; } },
     fetch: async () => ({ json: async () => ({ FileReferences: { Expressions: [{ Name: "Smile" }, { Name: "Blush" }], Motions: { Tap: [{}, {}], Idle: [{}] } } }) }),
     PIXI: { Application: class {
@@ -44,8 +54,23 @@ async function viewer() {
   assert.ok(messages.some(message => message.type === "loaded"));
   return { send, motions, values, messages, expressions, events, context, stops: () => stops,
     setAlpha: value => { alpha = value; }, internal, model,
-    advance: milliseconds => { now += milliseconds; }, tick: () => updates.beforeModelUpdate() };
+    advance: milliseconds => { now += milliseconds; }, tick: () => updates.beforeModelUpdate(), timers, silhouetteReads: () => silhouetteReads };
 }
+
+test("Live2D snapshots the alpha silhouette at bounded resolution only while requested", async () => {
+  const ui = await viewer();
+  assert.equal(ui.silhouetteReads(), 0);
+  ui.send("watch-hit-mask", { active: true });
+  const first = ui.messages.at(-1);
+  assert.equal(first.type, "hit-mask");
+  assert.deepEqual([first.mask.width, first.mask.height], [96, 192]);
+  assert.equal(first.mask.bits[0], 255);
+  ui.tick(); ui.tick();
+  assert.equal(ui.silhouetteReads(), 1);
+  assert.equal([...ui.timers.values()][0].delay, 100);
+  ui.send("watch-hit-mask", { active: false });
+  assert.equal(ui.timers.size, 0);
+});
 
 test("reply gestures are bounded and unavailable in click-only mode", async () => {
   const ui = await viewer();
